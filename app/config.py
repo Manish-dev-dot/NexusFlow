@@ -138,10 +138,13 @@ class ResilientChatModel:
         self._candidates = candidates
 
     def with_structured_output(self, schema: type[Any], **kwargs: Any) -> _ResilientStructuredRunnable:
-        structured = [
-            (label, model.with_structured_output(schema, **kwargs))
-            for label, model in self._candidates
-        ]
+        structured: list[tuple[str, Any]] = []
+        for label, model in self._candidates:
+            if label.startswith("groq:") and "method" not in kwargs:
+                # Groq tool-calling fails on large multiline Python strings; json_schema avoids tool_use_failed.
+                structured.append((label, model.with_structured_output(schema, method="json_schema", **kwargs)))
+            else:
+                structured.append((label, model.with_structured_output(schema, **kwargs)))
         return _ResilientStructuredRunnable(structured)
 
     async def ainvoke(self, input_data: Any, **kwargs: Any) -> Any:
@@ -240,6 +243,7 @@ def get_llm(
         add_gemini("gemini-4-argon")
         add_groq(groq_primary)
         add_groq(DEFAULT_GROQ_MODEL)
+        add_groq("openai/gpt-oss-120b")
     elif chosen_provider == "groq":
         if not has_groq:
             raise ValueError(
@@ -248,6 +252,7 @@ def get_llm(
             )
         add_groq(groq_primary)
         add_groq(DEFAULT_GROQ_MODEL)
+        add_groq("openai/gpt-oss-120b")
         add_gemini(gemini_primary)
         add_gemini(DEFAULT_GEMINI_MODEL)
     else:

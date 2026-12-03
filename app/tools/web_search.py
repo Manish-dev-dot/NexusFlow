@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
+_SEARCH_SEMAPHORE = asyncio.Semaphore(1)
+
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -49,10 +51,22 @@ def _clean_html_text(html: str, max_chars: int = 4000) -> str:
 
 
 def _ddg_search_sync(query: str, max_results: int) -> list[dict[str, Any]]:
-    """Run synchronous DuckDuckGo text search."""
-    with DDGS() as ddgs:
-        results = list(ddgs.text(query, max_results=max_results))
-    return results
+    """Run synchronous DuckDuckGo text search using reliable backends with query shortening fallback."""
+    queries_to_try = [query]
+    words = query.split()
+    if len(words) > 7:
+        queries_to_try.append(" ".join(words[:7]))
+
+    for candidate_query in queries_to_try:
+        for backend in ("lite", "auto", "html"):
+            try:
+                with DDGS() as ddgs:
+                    results = list(ddgs.text(candidate_query, max_results=max_results, backend=backend))
+                if results:
+                    return results
+            except Exception as exc:
+                logger.debug("DDGS backend=%s failed for '%s': %s", backend, candidate_query, exc)
+    return []
 
 
 async def _fetch_page_text(
@@ -95,7 +109,9 @@ async def search_and_fetch(
 ) -> list[SearchPageResult]:
     """Query DuckDuckGo asynchronously and enrich top results with cleaned page text."""
     try:
-        raw_results = await asyncio.to_thread(_ddg_search_sync, query, max_results)
+        async with _SEARCH_SEMAPHORE:
+            raw_results = await asyncio.to_thread(_ddg_search_sync, query, max_results)
+            await asyncio.sleep(0.25)
     except Exception as exc:
         logger.warning("DuckDuckGo search failed for '%s': %s", query, exc)
         return []
