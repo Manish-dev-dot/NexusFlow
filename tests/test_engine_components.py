@@ -9,9 +9,10 @@ from typing import Any
 import httpx
 import pytest
 
+from app.config import ResilientChatModel
 from app.main import app
 from app.memory.vector_store import LocalSentenceTransformerEF, LocalVectorMemory
-from app.schemas import NumericalDataPoint, ResearchFindings
+from app.schemas import ExecutionPlan, NumericalDataPoint, ResearchFindings, ResearchTask
 from app.tools.sandbox import execute_python_sandbox
 from tests.test_self_correction import FakeCyclicLLM, _mock_external_io
 
@@ -125,3 +126,44 @@ async def test_fastapi_ui_and_sse_stream(
     assert "event: node_update" in body
     assert "event: done" in body
     assert "Average: 25.00" in body
+
+
+@pytest.mark.asyncio
+async def test_resilient_chat_model_failover_on_503() -> None:
+    """Verify ResilientChatModel fails over cleanly when the primary model raises 503."""
+
+    class _FailingStructured:
+        async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+
+    class _WorkingStructured:
+        async def ainvoke(self, *args: Any, **kwargs: Any) -> ExecutionPlan:
+            return ExecutionPlan(
+                sub_queries=[ResearchTask(sub_query="test", rationale="test")],
+                coding_objective="test",
+                expected_output_format="test",
+            )
+
+    class _FailingModel:
+        def with_structured_output(self, schema: type[Any], **kwargs: Any) -> Any:
+            return _FailingStructured()
+
+        async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("503 UNAVAILABLE")
+
+    class _WorkingModel:
+        def with_structured_output(self, schema: type[Any], **kwargs: Any) -> Any:
+            return _WorkingStructured()
+
+        async def ainvoke(self, *args: Any, **kwargs: Any) -> str:
+            return "ok-fallback"
+
+    resilient = ResilientChatModel([
+        ("gemini:gemini-3.8-flash", _FailingModel()),
+        ("groq:qwen/qwen3.8-27b", _WorkingModel()),
+    ])
+
+    plan = await resilient.with_structured_output(ExecutionPlan).ainvoke("test")
+    assert len(plan.sub_queries) == 1
+    reply = await resilient.ainvoke("hello")
+    assert reply == "ok-fallback"

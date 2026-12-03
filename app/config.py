@@ -1,21 +1,28 @@
-"""Zero-cost configuration and deterministic loop guards for NexusFlow."""
+"""Zero-cost configuration, resilient LLM fallbacks, and deterministic loop guards for NexusFlow."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import time
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 # Deterministic loop guards (enforced defaults)
 MAX_CODE_RETRIES: int = 3
 SANDBOX_TIMEOUT_SECONDS: int = 15
+
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 
 
 class Settings(BaseSettings):
@@ -35,15 +42,15 @@ class Settings(BaseSettings):
     # Google Gemini (Free tier via Google AI Studio)
     google_api_key: str = Field(default="", description="Google AI Studio API key.")
     gemini_model: str = Field(
-        default="gemini-3.8-flash",
-        description="Gemini model name (e.g. gemini-3.8-flash, gemini-4-hydrogen).",
+        default=DEFAULT_GEMINI_MODEL,
+        description="Gemini model name (e.g. gemini-4-hydrogen, gemini-3.8-flash).",
     )
 
     # Groq (Free tier via GroqCloud)
     groq_api_key: str = Field(default="", description="Groq API key.")
     groq_model: str = Field(
-        default="llama-3.3-70b-versatile",
-        description="Groq model name.",
+        default=DEFAULT_GROQ_MODEL,
+        description="Groq model name (e.g. qwen/qwen3.8-27b, openai/gpt-oss-120b).",
     )
 
     # Deterministic execution guards
@@ -85,51 +92,167 @@ def get_settings() -> Settings:
     return Settings()
 
 
+def _is_valid_key(value: str | None, placeholder: str) -> bool:
+    return bool(value and value.strip() and value.strip() != placeholder)
+
+
+class _ResilientStructuredRunnable:
+    """Executes `.with_structured_output()` runnables with automatic model failover."""
+
+    def __init__(self, candidates: list[tuple[str, Any]]) -> None:
+        self._candidates = candidates
+
+    async def ainvoke(self, input_data: Any, **kwargs: Any) -> Any:
+        last_exc: Exception | None = None
+        for idx, (label, runnable) in enumerate(self._candidates):
+            try:
+                return await runnable.ainvoke(input_data, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Structured LLM candidate '%s' failed (%s); trying next fallback.", label, exc)
+                if idx + 1 < len(self._candidates):
+                    await asyncio.sleep(0.4)
+        assert last_exc is not None
+        raise last_exc
+
+    def invoke(self, input_data: Any, **kwargs: Any) -> Any:
+        last_exc: Exception | None = None
+        for idx, (label, runnable) in enumerate(self._candidates):
+            try:
+                return runnable.invoke(input_data, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Structured LLM candidate '%s' failed (%s); trying next fallback.", label, exc)
+                if idx + 1 < len(self._candidates):
+                    time.sleep(0.4)
+        assert last_exc is not None
+        raise last_exc
+
+
+class ResilientChatModel:
+    """Wraps ordered chat model candidates with automatic cross-model/provider fallback."""
+
+    def __init__(self, candidates: list[tuple[str, Any]]) -> None:
+        if not candidates:
+            raise ValueError("At least one LLM candidate is required.")
+        self._candidates = candidates
+
+    def with_structured_output(self, schema: type[Any], **kwargs: Any) -> _ResilientStructuredRunnable:
+        structured = [
+            (label, model.with_structured_output(schema, **kwargs))
+            for label, model in self._candidates
+        ]
+        return _ResilientStructuredRunnable(structured)
+
+    async def ainvoke(self, input_data: Any, **kwargs: Any) -> Any:
+        last_exc: Exception | None = None
+        for idx, (label, model) in enumerate(self._candidates):
+            try:
+                return await model.ainvoke(input_data, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Chat model candidate '%s' failed (%s); trying next fallback.", label, exc)
+                if idx + 1 < len(self._candidates):
+                    await asyncio.sleep(0.4)
+        assert last_exc is not None
+        raise last_exc
+
+    def invoke(self, input_data: Any, **kwargs: Any) -> Any:
+        last_exc: Exception | None = None
+        for idx, (label, model) in enumerate(self._candidates):
+            try:
+                return model.invoke(input_data, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Chat model candidate '%s' failed (%s); trying next fallback.", label, exc)
+                if idx + 1 < len(self._candidates):
+                    time.sleep(0.4)
+        assert last_exc is not None
+        raise last_exc
+
+
+def _build_gemini_model(model_name: str, api_key: str, temperature: float) -> Any:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    return ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=api_key,
+        temperature=temperature,
+    )
+
+
+def _build_groq_model(model_name: str, api_key: str, temperature: float) -> Any:
+    from langchain_groq import ChatGroq
+
+    return ChatGroq(
+        model=model_name,
+        groq_api_key=api_key,
+        temperature=temperature,
+    )
+
+
 def get_llm(
     provider: str | None = None,
     temperature: float = 0.0,
-) -> BaseChatModel:
-    """Instantiate the configured zero-cost LLM client.
+) -> ResilientChatModel:
+    """Instantiate the configured zero-cost LLM client with automatic fallbacks.
 
     Supports:
-    - ``gemini`` via ``langchain-google-genai`` (``gemini-3.8-flash``, ``gemini-4-hydrogen``, etc.)
-    - ``groq`` via ``langchain-groq``
+    - ``gemini`` via ``langchain-google-genai`` (default ``gemini-4-hydrogen``)
+    - ``groq`` via ``langchain-groq`` (default ``qwen/qwen3.8-27b``)
+    When both keys are configured, cross-provider failover activates automatically
+    if the primary model returns transient ``503 UNAVAILABLE`` or rate-limit errors.
     """
     settings = get_settings()
     chosen_provider = (provider or os.getenv("LLM_PROVIDER") or settings.llm_provider).lower()
 
-    if chosen_provider == "gemini":
-        from langchain_google_genai import ChatGoogleGenerativeAI
+    google_key = os.getenv("GOOGLE_API_KEY") or settings.google_api_key
+    groq_key = os.getenv("GROQ_API_KEY") or settings.groq_api_key
+    has_google = _is_valid_key(google_key, "your_google_api_key_here")
+    has_groq = _is_valid_key(groq_key, "your_groq_api_key_here")
 
-        api_key = os.getenv("GOOGLE_API_KEY") or settings.google_api_key
-        if not api_key:
+    gemini_primary = os.getenv("GEMINI_MODEL") or settings.gemini_model or DEFAULT_GEMINI_MODEL
+    groq_primary = os.getenv("GROQ_MODEL") or settings.groq_model or DEFAULT_GROQ_MODEL
+
+    candidates: list[tuple[str, Any]] = []
+    seen_labels: set[str] = set()
+
+    def add_gemini(model_name: str) -> None:
+        label = f"gemini:{model_name}"
+        if label not in seen_labels and has_google:
+            seen_labels.add(label)
+            candidates.append((label, _build_gemini_model(model_name, google_key, temperature)))
+
+    def add_groq(model_name: str) -> None:
+        label = f"groq:{model_name}"
+        if label not in seen_labels and has_groq:
+            seen_labels.add(label)
+            candidates.append((label, _build_groq_model(model_name, groq_key, temperature)))
+
+    if chosen_provider == "gemini":
+        if not has_google:
             raise ValueError(
                 "GOOGLE_API_KEY is required when LLM_PROVIDER='gemini'. "
                 "Set it in your .env file (free tier at https://aistudio.google.com)."
             )
-        model_name = os.getenv("GEMINI_MODEL") or settings.gemini_model
-        return ChatGoogleGenerativeAI(
-            model=model_name,
-            google_api_key=api_key,
-            temperature=temperature,
-        )
-
-    if chosen_provider == "groq":
-        from langchain_groq import ChatGroq
-
-        api_key = os.getenv("GROQ_API_KEY") or settings.groq_api_key
-        if not api_key:
+        add_gemini(gemini_primary)
+        add_gemini(DEFAULT_GEMINI_MODEL)
+        add_gemini("gemini-4-argon")
+        add_groq(groq_primary)
+        add_groq(DEFAULT_GROQ_MODEL)
+    elif chosen_provider == "groq":
+        if not has_groq:
             raise ValueError(
                 "GROQ_API_KEY is required when LLM_PROVIDER='groq'. "
                 "Set it in your .env file (free tier at https://console.groq.com)."
             )
-        model_name = os.getenv("GROQ_MODEL") or settings.groq_model
-        return ChatGroq(
-            model=model_name,
-            groq_api_key=api_key,
-            temperature=temperature,
+        add_groq(groq_primary)
+        add_groq(DEFAULT_GROQ_MODEL)
+        add_gemini(gemini_primary)
+        add_gemini(DEFAULT_GEMINI_MODEL)
+    else:
+        raise ValueError(
+            f"Unsupported LLM_PROVIDER '{chosen_provider}'. Expected 'gemini' or 'groq'."
         )
 
-    raise ValueError(
-        f"Unsupported LLM_PROVIDER '{chosen_provider}'. Expected 'gemini' or 'groq'."
-    )
+    return ResilientChatModel(candidates)
